@@ -1,0 +1,254 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>MK Family — Live Operator Dashboard</title>
+<style>
+  :root {
+    --brand: #5b21b6;
+    --bg: #f1f5f9;
+    --card: #ffffff;
+    --ink: #0f172a;
+    --muted: #64748b;
+    --border: #e2e8f0;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--ink); }
+  header {
+    background: var(--brand); color: #fff; padding: 14px 20px;
+    display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;
+  }
+  header h1 { font-size: 18px; }
+  header a { color: #ede9fe; text-decoration: none; font-size: 13px; border: 1px solid rgba(255,255,255,.35); padding: 6px 10px; border-radius: 6px; }
+  .wrap { max-width: 1280px; margin: 16px auto; padding: 0 16px 32px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .kpi { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+  .kpi span { font-size: 11px; color: var(--muted); display: block; }
+  .kpi strong { font-size: 22px; margin-top: 4px; display: block; }
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .tab {
+    background: #fff; border: 1px solid var(--border); border-radius: 8px;
+    padding: 8px 14px; font-size: 13px; cursor: pointer; font-weight: 600; color: #334155;
+  }
+  .tab.active { background: var(--brand); color: #fff; border-color: var(--brand); }
+  .panel { background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px; overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { color: var(--muted); font-size: 11px; text-transform: uppercase; }
+  .tag { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; margin-right: 4px; }
+  .t-red { background: #fee2e2; color: #991b1b; }
+  .t-amber { background: #fef3c7; color: #92400e; }
+  .t-purple { background: #ede9fe; color: #5b21b6; }
+  .t-green { background: #dcfce7; color: #166534; }
+  .t-gray { background: #f1f5f9; color: #334155; }
+  select.status-sel { padding: 4px 6px; border-radius: 6px; border: 1px solid var(--border); font-size: 12px; }
+  button.btn-ok { background: #16a34a; color: #fff; border: none; border-radius: 6px; padding: 5px 10px; cursor: pointer; font-size: 12px; }
+  .empty { color: var(--muted); font-size: 13px; padding: 12px 0; }
+  .dist { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; margin-bottom: 16px; }
+  .bar-row { display: flex; justify-content: space-between; font-size: 12px; padding: 3px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <h1>MK Family — Панель оператора и аналитика</h1>
+    <small id="upd">Обновление каждые 3 сек • UTC+5 (Asia/Aqtobe)</small>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <input id="pinInput" placeholder="PIN (если задан)" style="padding:6px 8px;border-radius:6px;border:none;font-size:12px;width:130px" />
+    <a href="/">💬 Открыть чат</a>
+  </div>
+</header>
+
+<div class="wrap">
+  <div class="kpis" id="kpis"></div>
+  <div class="dist">
+    <div class="panel">
+      <h3 style="font-size:13px;margin-bottom:8px;color:#5b21b6">Популярность ресторанов</h3>
+      <div id="restPop"></div>
+    </div>
+    <div class="panel">
+      <h3 style="font-size:13px;margin-bottom:8px;color:#5b21b6">Топ интентов</h3>
+      <div id="intentsBox"></div>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="orders">🧾 Заказы (Split)</button>
+    <button class="tab" data-tab="escalations">⚠️ Эскалации / Аллергии</button>
+    <button class="tab" data-tab="unmatched">🔍 Не найдено в меню</button>
+    <button class="tab" data-tab="audit">🩺 Аудит меню</button>
+    <button class="tab" data-tab="logs">📜 Логи и токены</button>
+  </div>
+
+  <div class="panel" id="tabContent">Загрузка…</div>
+</div>
+
+<script>
+let currentTab = "orders";
+let cache = {};
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]
+  ));
+}
+
+function pinQuery() {
+  const p = document.getElementById("pinInput").value.trim();
+  return p ? ("?pin=" + encodeURIComponent(p)) : "";
+}
+
+async function fetchAll() {
+  const pq = pinQuery();
+  const [an, ord, escList, unm, aud] = await Promise.all([
+    fetch("/api/analytics").then(r => r.json()),
+    fetch("/api/orders" + pq).then(r => r.ok ? r.json() : { orders: [], auth_error: true }),
+    fetch("/api/escalations" + pq).then(r => r.ok ? r.json() : { escalations: [], auth_error: true }),
+    fetch("/api/unmatched").then(r => r.json()),
+    fetch("/api/menu/audit").then(r => r.json()),
+  ]);
+  cache = { an, ord, escList, unm, aud };
+  renderKpis(an);
+  renderTab();
+  document.getElementById("upd").textContent = "Обновлено: " + new Date().toLocaleTimeString() + " • автообновление 3 сек";
+}
+
+function renderKpis(an) {
+  const cards = [
+    ["Запросов всего", an.total_queries],
+    ["Заказов", an.total_orders],
+    ["Split-заказов", an.split_orders],
+    ["С аллергиями", an.allergy_orders],
+    ["Конверсия", an.conversion_pct + "%"],
+    ["Ср. задержка", an.avg_latency_ms + " ms"],
+    ["Не найдено", an.unmatched_count],
+    ["Открытые эскалации", an.open_escalations],
+    ["Блок. инъекций", an.injections_blocked],
+    ["Токены / $", `${(an.total_prompt_tokens + an.total_completion_tokens)} / $${an.total_cost_usd}`],
+  ];
+  document.getElementById("kpis").innerHTML = cards.map(
+    ([l, v]) => `<div class="kpi"><span>${esc(l)}</span><strong>${esc(v)}</strong></div>`
+  ).join("");
+
+  const rp = Object.entries(an.restaurant_popularity || {});
+  document.getElementById("restPop").innerHTML = rp.length
+    ? rp.map(([k, v]) => `<div class="bar-row"><span>${esc(k)}</span><strong>${v}</strong></div>`).join("")
+    : `<div class="empty">Пока нет обращений</div>`;
+
+  const it = an.intents || [];
+  document.getElementById("intentsBox").innerHTML = it.length
+    ? it.map(r => `<div class="bar-row"><span>${esc(r.intent || "—")}</span><strong>${r.cnt}</strong></div>`).join("")
+    : `<div class="empty">Пока нет обращений</div>`;
+}
+
+async function updateOrderStatus(orderId, status) {
+  await fetch(`/api/orders/${encodeURIComponent(orderId)}/status${pinQuery()}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ status }),
+  });
+  fetchAll();
+}
+
+async function resolveEsc(id) {
+  await fetch(`/api/escalations/${id}/resolve${pinQuery()}`, { method: "POST" });
+  fetchAll();
+}
+
+function renderTab() {
+  const el = document.getElementById("tabContent");
+  if (currentTab === "orders") {
+    if (cache.ord?.auth_error) { el.innerHTML = `<div class="empty">Введите корректный PIN оператора сверху.</div>`; return; }
+    const orders = cache.ord?.orders || [];
+    if (!orders.length) { el.innerHTML = `<div class="empty">Заказов пока нет — оформите тестовый заказ в веб-чате или WhatsApp!</div>`; return; }
+    el.innerHTML = `<table><thead><tr><th>Заказ / Флаги</th><th>Гость / Время</th><th>Рестораны (Split)</th><th>Сумма</th><th>Статус</th></tr></thead><tbody>` +
+      orders.map(o => {
+        const flags = [
+          o.is_split_order ? `<span class="tag t-purple">SPLIT ×${o.restaurant_count}</span>` : "",
+          o.has_allergy_flag ? `<span class="tag t-red">АЛЛЕРГИЯ</span>` : "",
+          o.has_data_warning ? `<span class="tag t-amber">ОШИБКА ОПИСАНИЯ</span>` : "",
+          o.has_pepper_on_side_flag ? `<span class="tag t-amber">ПЕРЧИК РЯДОМ</span>` : "",
+        ].join("");
+        const soHtml = (o.suborders || []).map(so =>
+          `<div style="margin-bottom:4px"><strong>${esc(so.restaurant)}</strong> (${so.subtotal_kzt} ₸, ${esc(so.suborder_note)})</div>`
+        ).join("");
+        const itHtml = (o.items || []).map(i => `• ${i.quantity}× ${esc(i.dish_name)} [${esc(i.dish_id)}]`).join("<br>");
+        return `<tr>
+          <td><strong>${esc(o.order_id)}</strong><br>${flags}<div style="font-size:11px;color:#64748b;margin-top:4px">${esc(o.operator_notes)}</div></td>
+          <td>${esc(o.customer_name)}<br><code>${esc(o.customer_phone)}</code><br><small>${esc(o.fulfillment_type)} • ${esc(o.requested_time_label)}</small><br><small>${esc(o.delivery_address || "самовывоз")}</small></td>
+          <td>${soHtml}<div style="font-size:12px;color:#334155">${itHtml}</div></td>
+          <td>Еда: <b>${o.food_total_kzt} ₸</b><br>Дост.: ${o.delivery_fee_min_kzt} ₸<br>Итого от: <b>${o.estimated_total_from_kzt} ₸</b><br><small>${esc(o.payment_method)}</small></td>
+          <td><select class="status-sel" onchange="updateOrderStatus('${esc(o.order_id)}', this.value)">
+            ${["sent_to_operator","confirmed_by_operator","preparing","ready","completed","cancelled"].map(s => `<option value="${s}" ${o.status===s?"selected":""}>${s}</option>`).join("")}
+          </select></td>
+        </tr>`;
+      }).join("") + `</tbody></table>`;
+  } else if (currentTab === "escalations") {
+    if (cache.escList?.auth_error) { el.innerHTML = `<div class="empty">Введите корректный PIN оператора сверху.</div>`; return; }
+    const rows = cache.escList?.escalations || [];
+    if (!rows.length) { el.innerHTML = `<div class="empty">Открытых эскалаций нет.</div>`; return; }
+    el.innerHTML = `<table><thead><tr><th>ID</th><th>Причина</th><th>Детали</th><th>Статус</th><th></th></tr></thead><tbody>` +
+      rows.map(r => `<tr>
+        <td>#${r.id}</td>
+        <td><span class="tag ${r.reason==='allergy'?'t-red':'t-amber'}">${esc(r.reason)}</span></td>
+        <td>${esc(r.summary)}<br><small style="color:#64748b">${esc(r.created_at)} • ${esc(r.channel)}</small></td>
+        <td><span class="tag ${r.status==='open'?'t-amber':'t-green'}">${esc(r.status)}</span></td>
+        <td>${r.status==='open'?`<button class="btn-ok" onclick="resolveEsc(${r.id})">Закрыть</button>`:""}</td>
+      </tr>`).join("") + `</tbody></table>`;
+  } else if (currentTab === "unmatched") {
+    const top = cache.unm?.top || [];
+    if (!top.length) { el.innerHTML = `<div class="empty">Пока нет ненайденных запросов. Попробуйте в чате: «пицца с ананасами из Sarqyt» или «горячий чай в AFSONA»!</div>`; return; }
+    el.innerHTML = `<p style="font-size:12px;color:#64748b;margin-bottom:8px">Бизнес-ценность для MK Family: реальный спрос гостей на блюда, которых нет в меню или в выбранном ресторане.</p>
+      <table><thead><tr><th>Что искали</th><th>Ресторан</th><th>Причина</th><th>Кол-во</th><th>Последний раз</th></tr></thead><tbody>` +
+      top.map(r => `<tr>
+        <td><strong>${esc(r.raw_query)}</strong></td>
+        <td>${esc(r.requested_restaurant || "любой")}</td>
+        <td><span class="tag t-amber">${esc(r.reason)}</span></td>
+        <td><strong>${r.cnt}</strong></td>
+        <td><small>${esc(r.last_seen)}</small></td>
+      </tr>`).join("") + `</tbody></table>`;
+  } else if (currentTab === "audit") {
+    const aud = cache.aud || {};
+    const warnings = aud.warnings || [];
+    el.innerHTML = `<p style="font-size:12px;color:#334155;margin-bottom:10px">
+      Всего позиций: <b>${aud.total_items || 763}</b> •
+      Обогащено белком (вместо пустого <code>main_protein_auto</code>): <b>+${aud.proteins_filled_beyond_auto || 0}</b> •
+      Найдено расхождений/предупреждений: <b>${aud.warnings_count || warnings.length}</b>
+    </p><table><thead><tr><th>ID</th><th>Ресторан</th><th>Блюдо</th><th>Найденные проблемы</th></tr></thead><tbody>` +
+      warnings.map(w => `<tr>
+        <td><code>${esc(w.id)}</code></td>
+        <td>${esc(w.restaurant)}</td>
+        <td><strong>${esc(w.name)}</strong> <small>${esc(w.portion)}</small></td>
+        <td>${esc(Array.isArray(w.warnings) ? w.warnings.join("; ") : w.data_warning)}</td>
+      </tr>`).join("") + `</tbody></table>`;
+  } else if (currentTab === "logs") {
+    const logs = cache.an?.recent_logs || [];
+    if (!logs.length) { el.innerHTML = `<div class="empty">Логов пока нет.</div>`; return; }
+    el.innerHTML = `<table><thead><tr><th>Время</th><th>Канал / Яз</th><th>Запрос</th><th>Интент</th><th>Режим</th><th>ms / $</th></tr></thead><tbody>` +
+      logs.map(l => `<tr>
+        <td><small>${esc(l.created_at)}</small></td>
+        <td><span class="tag t-gray">${esc(l.channel)}/${esc(l.language)}</span></td>
+        <td>${esc(l.user_message)} ${l.injection_blocked?'<span class="tag t-red">BLOCKED</span>':''}</td>
+        <td><code>${esc(l.intent)}</code></td>
+        <td>${esc(l.provider_mode)}</td>
+        <td>${l.latency_ms}ms / $${l.cost_usd}</td>
+      </tr>`).join("") + `</tbody></table>`;
+  }
+}
+
+document.querySelectorAll(".tab").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach(b => b.classList.remove("active"));
+    btn.classList.add("active");
+    currentTab = btn.dataset.tab;
+    renderTab();
+  });
+});
+
+fetchAll();
+setInterval(fetchAll, 3000);
+</script>
+</body>
+</html>
