@@ -233,7 +233,7 @@ async def webhook_twilio(request: Request) -> Response:
     if not _check_rate_limit(sender):
         return Response(content=build_twiml_response("Подождите немного перед следующим сообщением."), media_type="application/xml")
 
- res = process_message(session_id=sender, user_message=body, channel="twilio")
+    res = process_message(session_id=sender, user_message=body, channel="twilio")
     reply_txt = voice_prefix + res["reply"]
     if msg_sid:
         _save_cached_webhook_reply(msg_sid, "twilio", sender, reply_txt)
