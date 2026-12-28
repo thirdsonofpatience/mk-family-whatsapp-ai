@@ -255,9 +255,17 @@ def _rank_candidates_rrf(
             rrf += 1.2 / (k + fts_ranks[did])
         if did in fuzzy_rank:
             rrf += 1.0 / (k + fuzzy_rank[did])
-        # Бонус за долю совпавших токенов
+        # Бонус за долю совпавших токенов + приоритет совпадения в НАЗВАНИИ + штраф за конфликт описания (напр. MK009!)
         if token_hits_map[did] > 0:
             rrf += 0.005 * token_hits_map[did]
+        name_hits = sum(
+            1 for tok in expanded_tokens
+            if (tok[:4] if len(tok) == 5 else (tok[:5] if len(tok) >= 6 else tok)) in name_n
+        )
+        if name_hits > 0:
+            rrf += 0.008 * name_hits
+        if r["data_warning"] and "в названии указано" in r["data_warning"]:
+            rrf -= 0.015
         if rrf > 0:
             scored.append((r, rrf, token_hits_map[did]))
 

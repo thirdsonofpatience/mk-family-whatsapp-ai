@@ -86,7 +86,7 @@ def _run_gemini_native_loop(
     ]
 
     contents: list[dict[str, Any]] = []
-    for h in history[-12:]:
+    for h in history[-8:]:
         role = "model" if h.get("role") == "assistant" else "user"
         txt = (h.get("content") or "").strip()
         if not txt:
@@ -196,6 +196,12 @@ def _verify_grounding_strict(
             if not real_dish:
                 issues.append(f"fake_id:{did}")
                 continue
+            rn_c = norm_text(real_dish["name"])
+            ln_c = norm_text(line)
+            if "куриц" in rn_c and "говядин" in ln_c and "куриц" not in ln_c:
+                issues.append(f"name_mismatch_for_{did}:expected_chicken")
+            elif "говядин" in rn_c and "куриц" in ln_c and "говядин" not in ln_c:
+                issues.append(f"name_mismatch_for_{did}:expected_beef")
             real_p = int(real_dish["price_kzt"])
             if prices_in_line:
                 # Цена в строке должна совпадать с real_p, кратностью real_p*qty, или ценой из ответа тула
@@ -369,6 +375,13 @@ def _run_deterministic_fallback(
                 rests_used.append(it["restaurant"])
         return res
 
+    # 0.5. Удаление конкретной позиции по ID («удали MK302», «убери MK302»)
+    rm_ids = re.findall(r"\b(MK\d{3})\b", user_message.upper())
+    if rm_ids and any(k in n for k in ("удали", "убери", "выкини", "минус", "алып таста", "ошир")):
+        for did in rm_ids:
+            call("update_cart_item", {"dish_id": did, "quantity": 0})
+        return f"Убрал *{', '.join(rm_ids)}* из корзины. Напишите *корзина*, чтобы проверить состав.", "remove_from_cart", trace, rests_used
+
     # 1. Очистка / просмотр корзины
     if any(k in n for k in ("очисти корзин", "удали все", "сбрось корзин", "пустая корзин")):
         call("clear_cart", {})
@@ -448,8 +461,8 @@ def _run_deterministic_fallback(
         # Проверка времени/доступности, даже если корзина ещё пустая (скрытый тест 18:50 -> 19:00, 03:00, 08:30!)
         if has_time_hint or any(k in n for k in ("работает", "открыт", "часы")):
             ft = parsed.get("fulfillment") or session["checkout"].get("fulfillment_type") or "delivery"
-            t_match = re.search(r"(?:завтра\s+(?:к|в)\s+)?\d{1,2}[:.]\d{2}|через\s+\d+\s*(?:мин|минут|час\w*)", user_message.lower())
-            t_str = t_match.group(0) if t_match else user_message
+            t_matches = re.findall(r"(?:завтра\s+(?:к|в)\s+)?\d{1,2}[:.]\d{2}|через\s+\d+\s*(?:мин|минут|час\w*)", user_message.lower())
+            t_str = t_matches[-1] if t_matches else user_message
             avail = call("check_availability_and_time", {"restaurant": req_rest, "fulfillment_type": ft, "requested_time": t_str})
             if not avail["allowed"]:
                 extra_pu = ""
@@ -855,7 +868,9 @@ def process_message(
     t0 = time.perf_counter()
     settings = get_settings()
     session = load_or_create_session(session_id, channel=channel, db_path=db_path)
-    if now_override:
+    if channel in ("web", "web_voice"):
+        session["now_override"] = now_override or None
+    elif now_override:
         session["now_override"] = now_override
 
     parsed = parse_preferences(user_message)
@@ -969,7 +984,7 @@ def process_message(
             )
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": _load_system_prompt() + dynamic_ctx},
-                *session["history"][-12:],
+                *session["history"][-8:],
                 {"role": "user", "content": user_message},
             ]
 

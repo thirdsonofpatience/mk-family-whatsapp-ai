@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime, time, timedelta
+from datetime import datetime, time, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -16,7 +16,16 @@ from db.database import get_connection
 from services.text_norm import detect_zone_from_text, format_kzt, norm_text
 
 
-TZ = ZoneInfo(get_settings().timezone)
+def _resolve_tz(name: str):
+    cand = (name or 'Asia/Aqtobe').strip()
+    if cand == 'Asia/Aktobe':
+        cand = 'Asia/Aqtobe'
+    try:
+        return ZoneInfo(cand)
+    except Exception:
+        return timezone(timedelta(hours=5))
+
+TZ = _resolve_tz(get_settings().timezone)
 
 
 def _hhmm_to_minutes(hhmm: str, is_close: bool = False) -> int:
