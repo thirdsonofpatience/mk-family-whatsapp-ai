@@ -248,7 +248,7 @@ document.querySelectorAll(".tab").forEach(btn => {
 });
 
 fetchAll();
-setInterval(fetchAll, 3000);
+setInterval(() => { if (document.activeElement && document.activeElement.tagName === "SELECT") return; fetchAll(); }, 3000);
 </script>
 </body>
 </html>

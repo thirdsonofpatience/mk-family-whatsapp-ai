@@ -332,6 +332,10 @@ async function sendText(text) {
       }),
     });
     const data = await res.json();
+    if (!res.ok) {
+      addMsg("bot", res.status === 422 ? "Сообщение слишком длинное (макс. 2000 символов) или пустое." : (data.detail || "Слишком много запросов, подождите минуту."));
+      return;
+    }
     const guardBadge = data.injection_blocked ? `<span class="badge-guard">INJECTION BLOCKED</span>` : "";
     addMsg("bot", data.reply || data.detail || "Ошибка ответа", `${guardBadge}<span>${esc(data.provider_mode || "")} • ${data.latency_ms || 0} ms</span>`);
     document.getElementById("dbgFsm").textContent = data.fsm_state || "—";
