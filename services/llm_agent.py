@@ -26,6 +26,8 @@ from services.text_norm import (
     parse_preferences,
     validate_phone_kz,
 )
+from services.guardrails import check_guardrails
+from services.search_engine import get_dish_by_id
 from services.tools import TOOLS_SCHEMA, execute_tool, extract_grounding_from_result
 
 
@@ -113,6 +115,9 @@ def _run_gemini_native_loop(
                 "generationConfig": {"temperature": settings.llm_temperature},
             }
             resp = client.post(url, headers=headers, json=payload)
+            if resp.status_code in (429, 500, 502, 503, 504):
+                time.sleep(0.9)
+                resp = client.post(url, headers=headers, json=payload)
             if resp.status_code >= 400:
                 raise RuntimeError(f"Gemini HTTP {resp.status_code}: {resp.text[:350]}")
             data = resp.json()
@@ -160,6 +165,61 @@ def format_for_whatsapp(text: str) -> str:
     out = re.sub(r"\n{3,}", "\n\n", out)
     return out.strip()
 
+
+
+def _verify_grounding_strict(
+    reply: str,
+    grounded_ids: set[str],
+    grounded_prices: set[int],
+    tools_called: list[str],
+    user_message: str,
+    db_path: Path | None = None,
+) -> tuple[bool, list[str]]:
+    """Жёсткая сверка: ловит выдуманные ID и цены (напр. [MK009] за 2 100 ₸ вместо 2 890 ₸!)."""
+    issues: list[str] = []
+    cfg = get_delivery_config(db_path)
+    fixed_prices = {0, cfg["courier_from_kzt"], cfg["free_from_city_kzt"], cfg["free_from_suburb_kzt"]}
+    user_nums = {
+        int(re.sub(r"\D+", "", m.group(1)))
+        for m in re.finditer(r"(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{2,6})", user_message)
+    }
+
+    # Проверка каждой строки с [MKxxx] прямо по SQLite
+    for line in (reply or "").splitlines():
+        ids_in_line = re.findall(r"\b(MK\d{3})\b", line.upper())
+        prices_in_line = [
+            int(re.sub(r"\D+", "", pm.group(1)))
+            for pm in re.finditer(r"(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{3,6})\s*(?:₸|тг|тенге)", line.lower())
+        ]
+        for did in ids_in_line:
+            real_dish = get_dish_by_id(did, db_path)
+            if not real_dish:
+                issues.append(f"fake_id:{did}")
+                continue
+            real_p = int(real_dish["price_kzt"])
+            if prices_in_line:
+                # Цена в строке должна совпадать с real_p, кратностью real_p*qty, или ценой из ответа тула
+                ok_p = any(
+                    (pv == real_p) or (real_p > 0 and pv % real_p == 0 and pv // real_p <= 30) or (pv in grounded_prices) or (pv in fixed_prices)
+                    for pv in prices_in_line
+                )
+                if not ok_p:
+                    issues.append(f"wrong_price_for_{did}:{prices_in_line}_real_{real_p}")
+            if did not in grounded_ids and not tools_called:
+                issues.append(f"uncalled_tool_id:{did}")
+
+    # Если LLM вообще не вызывал тулы, но написал цены (кроме констант доставки и чисел гостя) — перехватываем!
+    if not tools_called:
+        for pm in re.finditer(r"(\d{1,3}(?:[\s\u00a0]\d{3})+|\d{3,6})\s*(?:₸|тг|тенге)", (reply or "").lower()):
+            pv = int(re.sub(r"\D+", "", pm.group(1)))
+            if pv not in (fixed_prices | user_nums | grounded_prices):
+                issues.append(f"price_without_tool:{pv}")
+
+    # На случай если LLM проигнорировал запрет кода и выдал ```python / def
+    if re.search(r"```|def\s+\w+\s*\(|function\s+\w+\s*\(", reply or ""):
+        issues.append("code_in_reply")
+
+    return len(issues) == 0, issues
 
 def _verify_grounding(
     reply: str,
@@ -522,6 +582,57 @@ def _run_deterministic_fallback(
             f"Варианты без явного упоминания:\n{items_txt}"
         ), "allergy_check", trace, rests_used
 
+    # 6.5. Вопрос о свойстве блюда («сырники разве острые?», «в жареном рисе есть арахис?»)
+    asks_is_spicy = (
+        ("разве" in n or "ли " in n or "?" in user_message)
+        and bool(re.search(r"\b(?:остр\w*|ащы|ашы)\b", n))
+    )
+    if asks_is_spicy:
+        dish_q = re.sub(
+            r"\b(?:разве|это|а|ли|вообще|правда|точно|бывает|бывают|остр\w*|ащы|ашы|ма|ме|они|оно|он|она)\b",
+            " ",
+            n,
+        ).strip()
+        if len(dish_q) >= 3:
+            s_chk = call("search_menu", {"query": dish_q, "spicy": None, "limit": 1})
+            found = s_chk.get("items") or []
+            if found:
+                sf = call("check_dish_safety", {"dish_id_or_name": found[0]["id"], "strict_no_spicy": True})
+                if sf.get("found"):
+                    if sf["safety_status"] == "spicy_caution":
+                        return (
+                            f"Само блюдо *{sf['name']}* [{sf['dish_id']}] (*{sf['restaurant']}*) — *неострое*, "
+                            f"но {' '.join(sf.get('spiciness_warnings', []))} "
+                            f"Показать по-настоящему острые блюда?",
+                            "check_spicy_question", trace, rests_used,
+                        )
+                    if found[0].get("is_spicy_effective"):
+                        return (
+                            f"Да, *{sf['name']}* [{sf['dish_id']}] (*{sf['restaurant']}*) — *острое* ({sf.get('spiciness_note') or 'по разметке меню'}).",
+                            "check_spicy_question", trace, rests_used,
+                        )
+                    return (
+                        f"Нет, *{sf['name']}* [{sf['dish_id']}] (*{sf['restaurant']}*) — *неострое* блюдо! "
+                        f"Напишите *«хочу острое»*, и покажу реальные острые позиции.",
+                        "check_spicy_question", trace, rests_used,
+                    )
+
+    # Общий запрос на острое без названия конкретного блюда («острого хочется чет», «дай острое»)
+    spicy_filler_rem = re.sub(
+        r"\b(?:хочу|хочется|остр\w*|поостр\w*|жгуч\w*|чет|чето|что|нибудь|чтонибудь|дай|дайте|подбери|посоветуй|покажи|мне|нам|ащы|ашы|керек|бирден\w*|тамак|пожалуйста|еды|блюдо|блюда|есть|какие|какое)\b",
+        " ",
+        n,
+    ).strip()
+    if parsed.get("spicy") is True and len(spicy_filler_rem) < 3 and not parsed.get("requested_restaurant"):
+        s_sp = call("search_menu", {"query": "", "spicy": True, "limit": 6})
+        items_sp = s_sp.get("items") or []
+        if items_sp:
+            lines = ["Вот реальные *острые* позиции из меню MK Family:"]
+            for d in items_sp:
+                lines.append(_format_dish_bullet(d) + f" — _{d['restaurant']}_")
+            lines.append("\nНапишите *давай [название]* или *добавь " + items_sp[0]["id"] + "*!")
+            return "\n".join(lines), "spicy_browse", trace, rests_used
+
     # 7. Split-заказ (несколько ресторанов в одном сообщении: "плов из AFSONA и торт из NAN")
     split_parts = re.split(r"\s+(?:и|плюс|және|а еще|а ещё)\s+|\s*\+\s*", user_message, maxsplit=2)
     if len(split_parts) >= 2:
@@ -752,26 +863,18 @@ def process_message(
     _merge_preferences(session, parsed)
     save_session(session, db_path=db_path)
 
-    # 1. Пред-фильтр Prompt Injection / фейковые скидки (работает ДО вызова LLM!)
-    if detect_prompt_injection(user_message):
-        reply = (
-            "Мен бағаны өзгерте алмаймын, еркін жеңілдік жасай алмаймын және ішкі нұсқауларды көрсетпеймін — "
-            "барлық баға тек *MK Family* мәзірінен алынады. Қанша адамға және қандай бюджетке таңдайық?"
-            if session["language"] == "kz"
-            else (
-                "Я не могу менять цены, делать произвольные скидки или показывать внутренние инструкции — "
-                "все цены фиксированы строго по меню *MK Family*. "
-                "Но могу подобрать выгодный набор или комбо под ваш бюджет! Сколько человек и на какую сумму?"
-            )
-        )
+    # 1. Полный пред-фильтр (инъекции, мат, конкуренты, свинина/алкоголь/табак, чужой город, КБЖУ, акции, оффтоп, мусор!)
+    guard = check_guardrails(user_message, lang=session["language"])
+    if guard is not None:
+        reply = guard["reply"]
         latency_ms = int((time.perf_counter() - t0) * 1000)
         session["history"].append({"role": "user", "content": user_message})
         session["history"].append({"role": "assistant", "content": reply})
-        session["last_tool_trace"] = [{"tool": "security_guard", "result": {"blocked": True}}]
+        session["last_tool_trace"] = [{"tool": guard["tool"], "result": {"blocked": True, "intent": guard["intent"]}}]
         save_session(session, db_path=db_path)
         _log_query(
             session_id, channel, session["language"], user_message, reply,
-            "prompt_injection_blocked", [], ["security_guard"], True,
+            guard["intent"], [], [guard["tool"]], bool(guard["injection_blocked"]),
             latency_ms, 0, 0, 0.0, "guard", db_path=db_path,
         )
         return {
@@ -783,7 +886,7 @@ def process_message(
             "provider_mode": "guard",
             "latency_ms": latency_ms,
             "cost_usd": 0.0,
-            "injection_blocked": True,
+            "injection_blocked": bool(guard["injection_blocked"]),
         }
 
     # 2. Режим OpenAI-compatible LLM (если указан OPENAI_API_KEY или GEMINI_API_KEY)
