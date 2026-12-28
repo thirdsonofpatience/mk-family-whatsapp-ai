@@ -238,7 +238,7 @@ def main() -> int:
             s_order,
             fulfillment_type="delivery",
             delivery_address="Нур-Сити, вымышленный дом 1",
-            requested_time="2026-12-28T14:00",
+            requested_time=str(__import__('datetime').date.today()+__import__('datetime').timedelta(days=1))+'T14:00',
             payment_method="kaspi_qr_stub",
             customer_name="Тест Гость",
             customer_phone="+7 700 000 00 00",
